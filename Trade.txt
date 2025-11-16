@@ -1,0 +1,148 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>XAUUSD Trader</title>
+  <link rel="manifest" href="manifest.json"/>
+  <link rel="apple-touch-icon" href="https://via.placeholder.com/192/111/fff.png?text=GOLD"/>
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <style>
+    :root { --bg: #000; --card: #111; --text: #fff; --buy: #0f0; --sell: #f55; }
+    body { margin:0; padding:0; background:var(--bg); color:var(--text); font-family:-apple-system; }
+    .container { padding:15px; }
+    .card { background:var(--card); padding:16px; margin:10px 0; border-radius:16px; }
+    .price { font-size:24px; font-weight:bold; }
+    .signal { font-size:32px; font-weight:bold; text-align:center; margin:20px 0; }
+    .buy { color:var(--buy); } .sell { color:var(--sell); }
+    #log { height:200px; overflow:auto; font-size:12px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <div class="price" id="price">XAUUSD: —</div>
+      <div id="market">Market: —</div>
+    </div>
+    <div class="card signal" id="signal">NEUTRAL</div>
+    <div class="card">
+      <div id="indicators">Loading...</div>
+    </div>
+    <div class="card" id="log"></div>
+  </div>
+
+  <script>
+    const API_KEY = "YOUR_POLYGON_API_KEY_HERE"; // Replace with your free Polygon.io key
+    const WEBHOOK = "YOUR_MT5_WEBHOOK_URL_HERE"; // Optional: Your IFTTT or VPS webhook for auto-trading
+
+    let lastSignal = "NEUTRAL";
+
+    async function update() {
+      try {
+        // Real-time Price (Polygon.io)
+        const quoteRes = await fetch(`https://api.polygon.io/v2/last/trade/C:XAUUSD?apiKey=${API_KEY}`);
+        const quote = await quoteRes.json();
+        const price = (quote.results.bid + quote.results.ask) / 2 || quote.results.p;
+        document.getElementById("price").innerText = `XAUUSD: $${price.toFixed(2)}`;
+
+        // Market Status
+        const statusRes = await fetch(`https://api.polygon.io/v1/marketstatus/now?apiKey=${API_KEY}`);
+        const status = await statusRes.json();
+        const market = status.currencies.fx === "open" ? "OPEN" : "CLOSED";
+        document.getElementById("market").innerText = `Market: ${market}`;
+
+        // Historical Data for Indicators
+        const to = new Date().toISOString().split('T')[0];
+        const from = new Date(Date.now() - 365 * 86400000).toISOString().split('T')[0]; // 1 year
+        const aggsRes = await fetch(`https://api.polygon.io/v2/aggs/ticker/C:XAUUSD/range/1/day/${from}/${to}?apiKey=${API_KEY}`);
+        const aggs = await aggsRes.json();
+        const closes = aggs.results.map(r => r.c);
+        const highs = aggs.results.map(r => r.h);
+        const lows = aggs.results.map(r => r.l);
+        const deltas = closes.map((c, i) => i > 0 ? c - closes[i-1] : 0);
+
+        // SMA
+        const sma = (arr, n) => arr.slice(-n).reduce((a,b)=>a+b,0)/n;
+        const sma50 = sma(closes, 50);
+        const sma200 = sma(closes, 200);
+
+        // RSI (Simplified 14-period)
+        const gains = deltas.slice(-14).filter(d => d > 0).reduce((a,b)=>a+b,0)/14;
+        const losses = Math.abs(deltas.slice(-14).filter(d => d < 0).reduce((a,b)=>a+b,0)/14);
+        const rsi = 100 - (100 / (1 + (gains / losses || 1)));
+
+        // ATR
+        const trs = highs.slice(-14).map((h,i) => Math.max(h - lows[i], Math.abs(h - closes[i-1] || 0), Math.abs(lows[i] - closes[i-1] || 0)));
+        const atr = trs.reduce((a,b)=>a+b,0)/14;
+
+        // MACD (8,20,5 simplified)
+        const ema = (arr, span) => arr.reduce((acc, val, i) => acc + (val - acc) * (2 / (span + 1)), arr[0]);
+        const ema8 = ema(closes.slice(-8), 8);
+        const ema20 = ema(closes.slice(-20), 20);
+        const macd = ema8 - ema20;
+        const signalLine = ema([macd], 5); // Simplified
+
+        document.getElementById("indicators").innerHTML = `
+          SMA50: $${sma50.toFixed(2)}<br>
+          SMA200: $${sma200.toFixed(2)}<br>
+          RSI(14): ${rsi.toFixed(2)}<br>
+          ATR(14): $${atr.toFixed(2)}<br>
+          MACD(8,20,5): ${macd.toFixed(2)} (Signal: ${signalLine.toFixed(2)})
+        `;
+
+        // Signal Logic
+        const prevSma50 = sma(closes.slice(-51, -1), 50);
+        const prevSma200 = sma(closes.slice(-201, -1), 200);
+        const bullishCross = prevSma50 <= prevSma200 && sma50 > sma200;
+        const bearishCross = prevSma50 >= prevSma200 && sma50 < sma200;
+        let signal = "NEUTRAL";
+        if (bullishCross && macd > signalLine && rsi < 70) signal = "BUY";
+        if (bearishCross && macd < signalLine && rsi > 30) signal = "SELL";
+
+        const sigEl = document.getElementById("signal");
+        sigEl.innerText = signal;
+        sigEl.className = "card signal " + (signal === "BUY" ? "buy" : signal === "SELL" ? "sell" : "");
+
+        // Auto-Trade if Signal Changes
+        if (signal !== "NEUTRAL" && signal !== lastSignal && WEBHOOK) {
+          fetch(WEBHOOK, { method: "POST", body: JSON.stringify({signal, price, tp: price + 2*atr, sl: price - atr}), headers: {"Content-Type": "application/json"} });
+          log(`Sent ${signal} signal to MT5 @ $${price.toFixed(2)}`);
+        }
+        lastSignal = signal;
+
+      } catch (e) {
+        log("Error: " + e.message);
+      }
+    }
+
+    function log(msg) {
+      const logEl = document.getElementById("log");
+      logEl.innerHTML += `<div>[${new Date().toLocaleTimeString()}] ${msg}</div>`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    update();
+    setInterval(update, 300000); // 5 min
+  </script>
+</body>
+</html>
+
+
+
+{
+  "name": "XAUUSD Trader",
+  "short_name": "Gold Trader",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#111111",
+  "icons": [
+    {
+      "src": "https://via.placeholder.com/192/111/fff.png?text=GOLD",
+      "sizes": "192x192",
+      "type": "image/png"
+    }
+  ]
+}
